@@ -1,0 +1,116 @@
+---
+- name: Configure Minecraft server
+  hosts: minecraft
+  become: true
+  vars:
+    minecraft_version: "{{ minecraft_version | default('26.1.2') }}"
+    minecraft_home: /opt/minecraft
+    minecraft_user: minecraft
+    minecraft_group: minecraft
+    minecraft_service: /etc/systemd/system/minecraft.service
+    java_package: java-25-amazon-corretto-headless
+
+  tasks:
+    - name: Install dependencies
+      ansible.builtin.dnf:
+        name:
+          - "{{ java_package }}"
+          - python3
+          - coreutils
+        state: present
+
+    - name: Ensure minecraft group exists
+      ansible.builtin.group:
+        name: "{{ minecraft_group }}"
+        system: true
+
+    - name: Ensure minecraft user exists
+      ansible.builtin.user:
+        name: "{{ minecraft_user }}"
+        group: "{{ minecraft_group }}"
+        home: "{{ minecraft_home }}"
+        create_home: true
+        system: true
+        shell: /sbin/nologin
+
+    - name: Ensure minecraft home exists
+      ansible.builtin.file:
+        path: "{{ minecraft_home }}"
+        state: directory
+        owner: "{{ minecraft_user }}"
+        group: "{{ minecraft_group }}"
+        mode: '0755'
+
+    - name: Resolve server download URL
+      ansible.builtin.shell: |
+        python3 - "{{ minecraft_version }}" <<'PY'
+        import json
+        import sys
+        import urllib.request
+
+        version = sys.argv[1]
+        manifest = json.load(urllib.request.urlopen("https://launchermeta.mojang.com/mc/game/version_manifest.json"))
+        entry = next((item for item in manifest["versions"] if item["id"] == version), None)
+        if entry is None:
+            raise SystemExit(f"Minecraft version {version} was not found in the Mojang manifest.")
+        version_data = json.load(urllib.request.urlopen(entry["url"]))
+        print(version_data["downloads"]["server"]["url"])
+        PY
+      args:
+        executable: /bin/bash
+      register: minecraft_download_url
+      changed_when: false
+
+    - name: Download server jar
+      ansible.builtin.get_url:
+        url: "{{ minecraft_download_url.stdout }}"
+        dest: "{{ minecraft_home }}/server.jar"
+        owner: "{{ minecraft_user }}"
+        group: "{{ minecraft_group }}"
+        mode: '0644'
+
+    - name: Accept EULA
+      ansible.builtin.copy:
+        dest: "{{ minecraft_home }}/eula.txt"
+        content: "eula=true\n"
+        owner: "{{ minecraft_user }}"
+        group: "{{ minecraft_group }}"
+        mode: '0644'
+
+    - name: Install systemd unit
+      ansible.builtin.copy:
+        dest: "{{ minecraft_service }}"
+        content: |
+          [Unit]
+          Description=Minecraft Java Server
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ minecraft_user }}
+          Group={{ minecraft_group }}
+          WorkingDirectory={{ minecraft_home }}
+          ExecStart=/usr/bin/java -Xms1G -Xmx1G -jar {{ minecraft_home }}/server.jar nogui
+          ExecStop=/bin/kill -SIGINT $MAINPID
+          Restart=on-failure
+          RestartSec=10
+          TimeoutStopSec=120
+          KillSignal=SIGINT
+          SuccessExitStatus=143
+
+          [Install]
+          WantedBy=multi-user.target
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Enable and start minecraft service
+      ansible.builtin.systemd:
+        name: minecraft
+        enabled: true
+        state: restarted
